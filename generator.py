@@ -284,7 +284,7 @@ ISSUES_SCHEMA = {
 	"required": ["issues"]
 }
 
-ISSUES_INSTRUCTION = "Reply in JSON with one field, \"issues\": a list with one short sentence per problem. If there are no problems, reply with an empty list."
+ISSUES_INSTRUCTION = "Reply in JSON with one field, \"issues\": a list with one short sentence per problem. Only list clear problems; if there are none, reply with an empty list."
 
 
 def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO compare job description to cover letter
@@ -302,6 +302,12 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 
 	def compare_resume():
 
+		# The rules after the question spell out what counts as a problem.
+		#  -> Without them, small models list things that aren't exaggerations, like skills that
+		#     are on the resume's skills list, what the letter says about the company, or doubts
+		#     about whether the resume's own numbers are believable.
+		#  -> Every listed problem triggers a rewrite, and rewrites tend to drop good specifics,
+		#     so false alarms make letters both slower and blander.
 		content = "\n".join([
 			"Read this candidate's resume:",
 			"```",
@@ -316,6 +322,10 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 			"What qualifications did the candidate mention in the cover letter, but not their resume (if any)?",
 			"",
 			"I want to ensure that the candidate is not exaggerating their skills and/or experience.",
+			"",
+			"Only count skills, tools, jobs, employers, degrees and results (like numbers or achievements) that the candidate claims to have. Before listing one, look for it everywhere in the resume, including the skills list. If it's there in any wording, don't list it.",
+			"",
+			"Don't list what the letter says about the company or the job, the candidate's enthusiasm or opinions, or whether something on the resume seems believable.",
 			"",
 			ISSUES_INSTRUCTION
 		])
@@ -342,6 +352,10 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 
 	def compare_job():
 
+		# The rules after the question narrow this check to its purpose: catching a letter
+		# written for a different job (for example, details copied from an example letter).
+		#  -> Without them, small models flag skills from the candidate's background that the
+		#     job doesn't ask for, or naming one of several options the job allows (Flask or Django).
 		content = "\n".join([
 			"Read this job description:",
 			"```",
@@ -356,6 +370,10 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 			"What job requirements or job title did the candidate reference in the cover letter that cannot be found in the job description (if any)?",
 			"",
 			"I want to ensure that the candidate's cover letter is properly tailored to this job, and not a different job.",
+			"",
+			"Only list mistakes that point to a different job: a different company name or job title, or requirements the letter says this job has that the job description doesn't mention.",
+			"",
+			"It's fine for the letter to mention skills or experience from the candidate's background that the job doesn't ask for, or to name one of several options the job description allows.",
 			"",
 			ISSUES_INSTRUCTION
 		])
@@ -427,7 +445,12 @@ def revise(messages=[], letter="", feedback="", comments=[], debug=False, log_pa
 
 		lines += [f"*   {comment.strip()}" for comment in comments]
 
+	# Rewrites are told to leave everything else alone.
+	#  -> Otherwise the model tends to reword the whole letter, and specific results from
+	#     the resume (the strongest part of a cover letter) get lost along the way.
 	lines += [
+		"",
+		"Only change what the feedback asks for. Keep the rest of the letter as it is, especially specific results and numbers from the resume.",
 		"",
 		"Reply ONLY with the cover letter, no commentary!"
 	]
