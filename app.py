@@ -562,20 +562,24 @@ def letter_generate():
 	examples = []
 	# if sample:
 	# 	examples += [(resume, "No job description provided.", sample)]
+	# Saved letters are passed oldest first; `generate` keeps only the most recent few.
+	#  -> Save folders are named by date and time, so sorting them puts the newest last.
+	#  -> The save for this same job is skipped: when regenerating, its letter is an earlier
+	#     version of the one being written, and would take an example slot from another job.
+	loaded_id = get_loaded_id(user_id, job)
 	if os.path.exists(save_path):
-		for directory in os.listdir(save_path):
+		for directory in sorted(os.listdir(save_path)):
+			if directory == loaded_id:
+				continue
 			# if read_user_file(user_id, "letter.md") != read_user_file(user_id, os.path.join(save_path, directory, "letter.md")):
 			# # if feedback or read_user_file(user_id, "letter.md") != read_user_file(user_id, os.path.join(save_path, directory, "letter.md")):
 			examples += [load(os.path.join(save_path, directory))]
-	if len(examples) > 10:
-		examples = examples[len(examples) - 10:]
-	
+
 	# Clear logs
 	write_user_file("# Nothing here yet...", user_id, "messages.md")
 
 	# Use Ollama to generate the job title and cover letter
-	title = pick_job_title(job)
-	letter = generate(examples, 
+	letter, title = generate(examples,
 				   resume, 
 				   job, 
 				   comments=session["feedback"], 
