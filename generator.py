@@ -1,5 +1,6 @@
 import os
 import re
+import json
 from datetime import datetime
 
 import ollama as o
@@ -8,13 +9,54 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
 
-BASE_MODEL = 'llama3.1'
+# Settings for talking to Ollama, kept in `ollama.json` like the app's other config files.
+#  -> The file is created with these defaults on first run; edit it to change them.
+#  -> "model": the Ollama model that writes the letters. Pull it first with `ollama pull <name>`.
+#  -> "context_length": how much text (in tokens) the model can see at once, prompt and reply together.
+#     Ollama's own default is small and it silently cuts off anything longer, which used to drop
+#     the resume or the instructions. 8192 fits an 8B model on an 8 GB GPU; see the README to go higher.
+#  -> "keep_alive": how long Ollama keeps the model in GPU memory after a request.
+#     Loading it can take 10-15 seconds, so keeping it around makes the next letter start right away.
+ollama_options = {"model": "llama3.1", "context_length": 8192, "keep_alive": "30m"}
+ollama_options_path = "ollama.json"
+if not os.path.exists(ollama_options_path):
+	with open(ollama_options_path, "w", encoding="utf-8") as ollama_options_file:
+		json.dump(ollama_options, ollama_options_file, indent=4)
+else:
+	with open(ollama_options_path, "r", encoding="utf-8") as ollama_options_file:
+		for key, value in json.load(ollama_options_file).items():
+			ollama_options[key] = value
+
+BASE_MODEL = ollama_options["model"]
+CONTEXT_LENGTH = ollama_options["context_length"]
+KEEP_ALIVE = ollama_options["keep_alive"]
+
+# How many past letters to show the model as examples of the candidate's writing style.
+#  -> Each one takes up room in the context, so only the most recent few are sent.
+#  -> Three is enough to pick up a writing voice while leaving space for the resume and job posting.
+MAX_EXAMPLES = 3
 
 model = 'cover-letter-generator'
 prompt = open("prompt.md", encoding="utf-8").read()
 
 o.create(model=model, from_=BASE_MODEL, system=prompt)
 ollama = o.Client()
+
+
+def chat(model_name, messages, schema=None) -> str:
+
+	# Sends a conversation to Ollama and returns the reply text. Every request goes through here.
+	#  -> All requests must ask for the same context length: Ollama reloads the model from scratch
+	#     whenever it changes, and this app switches between two model names on the same weights.
+	#  -> `schema` asks Ollama to reply in JSON with exactly those fields, so replies can be read
+	#     reliably instead of guessing from free text (for example, checking if it starts with "No").
+	return ollama.chat(
+		model_name,
+		messages=messages,
+		format=schema,
+		options={"num_ctx": CONTEXT_LENGTH},
+		keep_alive=KEEP_ALIVE,
+	).message.content
 
 
 def main():
@@ -61,7 +103,8 @@ def main():
 	open(JOB_PATH, "w", encoding="utf-8").write(job_posting)
 
 	examples = []
-	for directory in os.listdir(SAVE_PATH):
+	# Save folders are named by date and time, so sorting puts the newest letters last
+	for directory in sorted(os.listdir(SAVE_PATH)):
 		path = os.path.join(SAVE_PATH, directory)
 		if os.path.isdir(path):
 			# print(f"Loading `{path}`...")
@@ -70,7 +113,7 @@ def main():
 
 	feedback = []
 	while True:
-		cover_letter = generate(examples=examples, resume=resume, job_posting=job_posting, comments=feedback)
+		cover_letter, title = generate(examples=examples, resume=resume, job_posting=job_posting, comments=feedback)
 		open(LETTER_PATH, "w", encoding="utf-8") \
 			.write(cover_letter)
 		print("\033[32m")
@@ -84,13 +127,31 @@ def main():
 			feedback += [f]
 
 	if input("\nSave? (y/n): ").lower() == "y":
-		path = save(SAVE_PATH, resume, job_posting, cover_letter)
+		path = save(SAVE_PATH, resume, job_posting, cover_letter, title=title)
 		print(f"Saved to `{path}`.")
+
+
+# The shape of the first draft's reply: the job's title and the letter itself.
+#  -> Asking for both at once saves a separate request just to name the job.
+DRAFT_SCHEMA = {
+	"type": "object",
+	"properties": {
+		"title": {"type": "string"},
+		"letter": {"type": "string"}
+	},
+	"required": ["title", "letter"]
+}
 
 
 def generate(examples=[], resume="", job_posting="", comments=[], sample="", callback=lambda message: print(f"\033[90mStatus: {message}\033[90m"), debug=False, log_path="messages.md"):
 	
 	messages = []
+
+	# Only the letters from past saves are shown to the model, as examples of how the candidate writes.
+	#  -> Each save also holds a resume and job posting, but the resume is almost always the same one
+	#     sent below, and repeating it for every example filled up the model's context.
+	#  -> Saves are passed in oldest first, so this keeps the most recent letters.
+	example_letters = [letter for _, _, letter in examples][-MAX_EXAMPLES:]
 
 	def format_user_message(resume, job_posting, comments=[]):
 		
@@ -105,6 +166,18 @@ def generate(examples=[], resume="", job_posting="", comments=[], sample="", cal
 			job_posting,
 			"```"
 		]
+
+		if example_letters:
+			lines += [
+				"",
+				"Here are cover letters the candidate wrote for other jobs. Match their voice and style, but only mention details that fit this job posting:"
+			]
+			for example_letter in example_letters:
+				lines += [
+					"```",
+					example_letter,
+					"```"
+				]
 	
 		if not sample: # or len(comments) > 0:
 			lines += [
@@ -132,24 +205,14 @@ def generate(examples=[], resume="", job_posting="", comments=[], sample="", cal
 
 		lines += [
 			"",
-			"Reply ONLY with the cover letter, no commentary!"
+			"Reply in JSON with two fields:",
+			"*   \"title\": the job title and company name, formatted as `<job title> at <company name>`.",
+			"*   \"letter\": the complete cover letter, with a blank line between paragraphs."
 		]
 
 		# print(*lines)
 
 		return "\n".join(lines)
-
-	for r, j, c in examples:
-		messages += [
-			{
-				"role": "user",
-				"content": format_user_message(r, j)
-			},
-			{
-				"role": "assistant",
-				"content": c
-			}
-		]
 
 	messages += [
 		{
@@ -165,14 +228,24 @@ def generate(examples=[], resume="", job_posting="", comments=[], sample="", cal
 	# else:
 		# callback("Reviewing your feedback...")
 
-	cover_letter = ollama \
-		.chat(model, messages=messages) \
-		.message \
-		.content \
+	reply = chat(model, messages, schema=DRAFT_SCHEMA)
+
+	# Reads the title and letter out of the JSON reply.
+	#  -> If the reply isn't JSON (an Ollama too old to support JSON replies), the whole reply
+	#     is used as the letter and the title is asked for separately, like before.
+	try:
+		draft = json.loads(reply)
+	except json.JSONDecodeError:
+		draft = {"title": "", "letter": reply}
+	title = draft.get("title", "").strip().split("\n")[0] or pick_job_title(job_posting)
+	cover_letter = draft.get("letter", "") \
 		.strip() \
 		.replace("\n\n", "\n") \
 		.replace("\n", "\n\n")
 
+	# Kept in the conversation as plain text rather than the JSON reply.
+	#  -> The rewrite requests that follow ask for plain text, and the model tends to copy
+	#     the format of its own earlier replies.
 	messages += [
 		{
 			"role": "assistant",
@@ -192,12 +265,40 @@ def generate(examples=[], resume="", job_posting="", comments=[], sample="", cal
 			cover_letter = revise(messages=messages, letter=cover_letter, feedback=feedback, comments=comments, debug=debug, log_path=log_path)
 		else:
 			callback(DONE_MESSAGE)
-			return cover_letter
+			return cover_letter, title
 	callback(DONE_MESSAGE)
-	return cover_letter
+	return cover_letter, title
+
+
+# The shape of a review check's reply: a list of problems found in the letter.
+#  -> One request per check is enough: an empty list means the letter passed, so there's
+#     no need for a second request asking the model to sum up its answer as "Yes" or "No".
+ISSUES_SCHEMA = {
+	"type": "object",
+	"properties": {
+		"issues": {
+			"type": "array",
+			"items": {"type": "string"}
+		}
+	},
+	"required": ["issues"]
+}
+
+ISSUES_INSTRUCTION = "Reply in JSON with one field, \"issues\": a list with one short sentence per problem. If there are no problems, reply with an empty list."
 
 
 def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO compare job description to cover letter
+
+	def read_issues(reply) -> str:
+
+		# Turns a check's JSON reply into a bulleted list for the rewrite request ("" if no problems).
+		#  -> If the reply can't be read, the letter is treated as passing, so a bad reply
+		#     never triggers a rewrite based on nothing.
+		try:
+			issues = json.loads(reply)["issues"]
+		except (json.JSONDecodeError, KeyError, TypeError):
+			return ""
+		return "\n".join([f"*   {str(issue).strip()}" for issue in issues if str(issue).strip()])
 
 	def compare_resume():
 
@@ -214,7 +315,9 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 			"",
 			"What qualifications did the candidate mention in the cover letter, but not their resume (if any)?",
 			"",
-			"I want to ensure that the candidate is not exaggerating their skills and/or experience."
+			"I want to ensure that the candidate is not exaggerating their skills and/or experience.",
+			"",
+			ISSUES_INSTRUCTION
 		])
 
 		messages = [
@@ -224,40 +327,18 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 			}
 		]
 
-		feedback = ollama.chat(model, messages=messages).message.content
+		reply = chat(model, messages, schema=ISSUES_SCHEMA)
 
 		messages += [
 			{
 				"role": "assistant",
-				"content": feedback
-			},
-			{
-				"role": "user",
-				"content": "\n".join([
-					"So, did the candidate mention any qualifications in the cover letter, but not the resume?",
-					"",
-					"Could they be exaggerating their skills and/or experience to fit the job requirements?",
-					"",
-					"Reply in one word: \"Yes\" or \"No\"."
-				])
-			}
-		]
-
-		choice = ollama.chat(model, messages=messages).message.content
-
-		messages += [
-			{
-				"role": "assistant",
-				"content": choice
+				"content": reply
 			}
 		]
 
 		log_messages(messages, title="Compare Resume", log_path=log_path, debug=debug)
 
-		if choice.lower().startswith("no"):
-			return ""
-		else:
-			return feedback
+		return read_issues(reply)
 
 	def compare_job():
 
@@ -274,7 +355,9 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 			"",
 			"What job requirements or job title did the candidate reference in the cover letter that cannot be found in the job description (if any)?",
 			"",
-			"I want to ensure that the candidate's cover letter is properly tailored to this job, and not a different job."
+			"I want to ensure that the candidate's cover letter is properly tailored to this job, and not a different job.",
+			"",
+			ISSUES_INSTRUCTION
 		])
 
 		messages = [
@@ -284,40 +367,18 @@ def validate(letter="", resume="", job="", debug=False, log_path=""): #TODO comp
 			}
 		]
 
-		feedback = ollama.chat(model, messages=messages).message.content
+		reply = chat(model, messages, schema=ISSUES_SCHEMA)
 
 		messages += [
 			{
 				"role": "assistant",
-				"content": feedback
-			},
-			{
-				"role": "user",
-				"content": "\n".join([
-					"So, did the candidate reference any job requirements or job title in the cover letter that cannot be found in the job description?",
-					"",
-					"Could the candidate be confusing this job's requirments with another jobs requirments?",
-					"",
-					"Reply in one word: \"Yes\" or \"No\"."
-				])
-			}
-		]
-
-		choice = ollama.chat(model, messages=messages).message.content
-
-		messages += [
-			{
-				"role": "assistant",
-				"content": choice
+				"content": reply
 			}
 		]
 
 		log_messages(messages, title="Compare Job Description", log_path=log_path, debug=debug)
 
-		if choice.lower().startswith("no"):
-			return ""
-		else:
-			return feedback
+		return read_issues(reply)
 	
 	feedback = ""
 
@@ -376,7 +437,7 @@ def revise(messages=[], letter="", feedback="", comments=[], debug=False, log_pa
 		"content": "\n".join(lines)
 	}]
 
-	cover_letter = ollama.chat(model, messages=messages).message.content
+	cover_letter = chat(model, messages)
 
 	messages += [{
 		"role": "assistant",
@@ -430,9 +491,7 @@ def get_job_posting(url: str, callback=lambda message: print(f"\033[90mStatus: {
 		}
 	]
 
-	reply = ollama.chat(model=BASE_MODEL, messages=messages) \
-		.message \
-		.content \
+	reply = chat(BASE_MODEL, messages) \
 		.replace("\n", "\n\n")
 
 	if "```" in reply:
@@ -477,9 +536,7 @@ def text_to_markdown(text: str) -> str:
 		}
 	]
 
-	reply = ollama.chat(model=BASE_MODEL, messages=messages) \
-		.message \
-		.content \
+	reply = chat(BASE_MODEL, messages) \
 		.replace("\n", "\n\n")
 
 	if "```" in reply:
@@ -508,9 +565,7 @@ def pick_job_title(job_posting: str) -> str:
 		}
 	]
 
-	reply = ollama.chat(model=BASE_MODEL, messages=messages) \
-		.message \
-		.content \
+	reply = chat(BASE_MODEL, messages)
 
 	reply = reply.split("\n")[0]
 
@@ -624,9 +679,7 @@ def name_from_resume(resume: str) -> str:
 		}
 	]
 
-	reply = ollama.chat(model=BASE_MODEL, messages=messages) \
-		.message \
-		.content \
+	reply = chat(BASE_MODEL, messages)
 
 	if len(reply.split()) > 1:
 		return ""

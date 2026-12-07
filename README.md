@@ -58,6 +58,37 @@ Feedback:
 
 The command-line tool will extract job descriptions from the provided URL or allow manual input. It then generates a cover letter draft, which the user can refine with iterative feedback before saving the final version.
 
+## Ollama Settings
+
+The first run creates `ollama.json` with these defaults:
+
+```json
+{
+    "model": "llama3.1",
+    "context_length": 8192,
+    "keep_alive": "30m"
+}
+```
+
+- `model`: the Ollama model that writes the letters. Pull it first with `ollama pull <model>`. Keep Ollama up to date, since newer models need a newer Ollama.
+- `context_length`: how much text (in tokens) the model can see at once, prompt and reply together. Ollama's own default is small and silently cuts off anything longer. 8192 fits an 8B model on an 8 GB GPU.
+- `keep_alive`: how long Ollama keeps the model loaded after a request, so the next letter doesn't wait for it to load again.
+
+Restart the app after changing `ollama.json`.
+
+### Getting More Out of an 8 GB GPU
+
+These two Ollama settings roughly halve the memory the context uses, which leaves room for a longer one (for example `"context_length": 16384` with an 8B model):
+
+```
+OLLAMA_FLASH_ATTENTION=1
+OLLAMA_KV_CACHE_TYPE=q8_0
+```
+
+On Windows, add them as user environment variables, then quit Ollama from the tray icon and open it again.
+
+To check that the model fits, run `ollama ps` while a letter is being written. The `PROCESSOR` column should say `100% GPU`; if part of the model is on the CPU, it will be much slower, so lower `context_length` or use a smaller model.
+
 ## File Structure
 
 ```
